@@ -248,9 +248,36 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(503))))
         self.context.bot_data["schedule"] = self.client
         self.clock(datetime(2026, 12, 17, 12))
-        await show_schedule(self.update, self.context, "today")
+        with self.assertLogs("app.schedule", level="WARNING") as logs:
+            await show_schedule(self.update, self.context, "today")
         message = self.update.effective_message.reply_text.await_args.args[0]
         self.assertIn("сейчас недоступен", message)
+        self.assertIn("HTTP 503", message)
+        self.assertIn("HTTPStatusError", logs.output[0])
+
+    async def test_connection_error_keeps_diagnostic_cause_in_logs(self):
+        await self.client.close()
+
+        def disconnected(request):
+            raise httpx.ConnectError("Name or service not known", request=request)
+
+        self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(disconnected)))
+        with self.assertLogs("app.schedule", level="WARNING") as logs:
+            with self.assertRaises(ScheduleError):
+                await self.client.get_week(174)
+        self.assertIn("ConnectError", logs.output[0])
+        self.assertIn("Name or service not known", logs.output[0])
+
+    async def test_timeout_is_reported_separately(self):
+        await self.client.close()
+
+        def timeout(request):
+            raise httpx.ReadTimeout("Timed out", request=request)
+
+        self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(timeout)))
+        with self.assertLogs("app.schedule", level="WARNING"):
+            with self.assertRaisesRegex(ScheduleError, "вовремя"):
+                await self.client.get_week(174)
 
 
 class FakeTelegram(BaseRequest):

@@ -34,9 +34,16 @@ BOT_TIMEZONE=Europe/Samara
 
 ## Railway
 
-Файл `requirements.txt` в корне проекта содержит все зависимости, включая
-`python-dotenv` для импорта `dotenv`. Railway устанавливает их при сборке.
-В `railway.json` задана команда запуска `python bot.py`.
+В `railway.json` выбрана сборка через `Dockerfile`. При сборке выполняется
+`python -m pip install -r requirements.txt`, затем `import bot` проверяет
+наличие всех библиотек, включая `python-dotenv` для импорта `dotenv`.
+Команда запуска — `python bot.py`.
+
+Загрузи в репозиторий `Dockerfile`, `.dockerignore`, `requirements.txt` и
+`railway.json` вместе с кодом бота. Убедись, что Railway собирает последний
+коммит нужной ветки и Root Directory указывает на папку с этими файлами.
+В Build Logs должна появиться сборка Dockerfile и строка `Bot dependencies OK`.
+Если её нет, Railway использует другую конфигурацию или старый исходный код.
 
 В Variables сервиса добавь `BOT_TOKEN`, `DEFAULT_GROUP_ID=174` и
 `BOT_TIMEZONE=Europe/Samara`. Файл `.env` загружать не требуется.
@@ -44,6 +51,12 @@ BOT_TIMEZONE=Europe/Samara
 Если в настройках сервиса задана своя команда запуска, выставь `python bot.py`.
 Используй один экземпляр сервиса; локальный бот с тем же токеном останови
 перед запуском Railway, чтобы не возникал конфликт polling.
+
+При ошибке доступа к сайту в Railway Logs появится строка
+`Schedule request failed` с типом ошибки и её причиной. `HTTPStatusError`
+содержит HTTP-статус, `ConnectError` — ошибку подключения или DNS,
+`ConnectTimeout`/`ReadTimeout` — тайм-аут. Подключение повторяется один раз;
+проверка HTTPS остаётся включённой.
 
 ## Кнопки и команды
 

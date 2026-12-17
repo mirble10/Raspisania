@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime, time
+import logging
 import re
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
@@ -11,6 +12,7 @@ import httpx
 
 BASE_URL = "https://lk.ks.psuti.ru/"
 DATE_PATTERN = r"\d{2}\.\d{2}\.\d{4}"
+logger = logging.getLogger(__name__)
 
 
 class ScheduleError(Exception):
@@ -135,7 +137,11 @@ def parse_week(html: str | bytes, group_id: int, url: str = BASE_URL) -> Week:
 class ScheduleClient:
     def __init__(self, default_group: int = 174, *, http: httpx.AsyncClient | None = None):
         self.default_group = default_group
-        self.http = http or httpx.AsyncClient(timeout=20, follow_redirects=True)
+        self.http = http or httpx.AsyncClient(
+            timeout=httpx.Timeout(30, connect=10),
+            follow_redirects=True,
+            transport=httpx.AsyncHTTPTransport(retries=1),
+        )
         self._cache: dict[tuple[int, int | None], tuple[float, Week]] = {}
 
     async def close(self):
@@ -153,7 +159,18 @@ class ScheduleClient:
             response = await self.http.get(BASE_URL, params=params)
             response.raise_for_status()
         except httpx.HTTPError as error:
-            raise ScheduleError("Сайт расписания сейчас недоступен. Попробуй немного позже.") from error
+            logger.warning(
+                "Schedule request failed: host=lk.ks.psuti.ru group=%s week=%s error=%s detail=%s cause=%s",
+                group_id, week_id, type(error).__name__, str(error),
+                str(error.__cause__) if error.__cause__ else "none",
+            )
+            if isinstance(error, httpx.HTTPStatusError):
+                detail = f"Сервер сайта вернул HTTP {error.response.status_code}."
+            elif isinstance(error, httpx.TimeoutException):
+                detail = "Сайт не ответил серверу бота вовремя."
+            else:
+                detail = "С сервера бота не удалось установить соединение с сайтом."
+            raise ScheduleError(f"Сайт расписания сейчас недоступен. {detail} Попробуй немного позже.") from error
         try:
             week = parse_week(response.content, group_id, str(response.url))
         except ValueError as error:
