@@ -1,0 +1,4 @@
+python-telegram-bot==22.8
+httpx==0.28.1
+beautifulsoup4>=4.14,<5
+python-dotenv>=1.2,<2

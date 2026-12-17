@@ -1,0 +1,6 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+schedule_bot.db
+schedule_bot.db-*
