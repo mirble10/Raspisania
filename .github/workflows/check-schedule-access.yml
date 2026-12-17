@@ -1,0 +1,46 @@
+name: Check schedule access
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: python3 -m pip install -r requirements.txt
+
+      - name: Check timetable from GitHub network
+        run: |
+          python3 - <<'PY'
+          import asyncio
+          import logging
+          from app.schedule import ScheduleClient, ScheduleError
+
+          logging.basicConfig(level=logging.INFO)
+          logging.getLogger("httpx").setLevel(logging.WARNING)
+
+          async def main():
+              client = ScheduleClient()
+              try:
+                  current = await client.get_week(174)
+                  print(f"SCHEDULE_ACCESS_OK: {current.group_name}, {current.start} — {current.end}, events={len(current.lessons)}", flush=True)
+                  if current.next_id is not None:
+                      following = await client.get_week(174, current.next_id)
+                      print(f"NEXT_WEEK_OK: {following.start} — {following.end}, events={len(following.lessons)}", flush=True)
+              except ScheduleError as error:
+                  print(f"SCHEDULE_ACCESS_FAILED: {error}", flush=True)
+                  raise SystemExit(1) from None
+              finally:
+                  await client.close()
+
+          asyncio.run(main())
+          PY

@@ -3,7 +3,9 @@
 import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, time
+from ipaddress import IPv4Address
 import logging
+import os
 import re
 import socket
 from time import monotonic
@@ -142,6 +144,12 @@ def parse_week(html: str | bytes, group_id: int, url: str = BASE_URL) -> Week:
 class ScheduleClient:
     def __init__(self, default_group: int = 174, *, http: httpx.AsyncClient | None = None):
         self.default_group = default_group
+        self.connect_ip = os.environ.get("SCHEDULE_CONNECT_IP", "").strip()
+        if self.connect_ip:
+            try:
+                self.connect_ip = str(IPv4Address(self.connect_ip))
+            except ValueError:
+                raise ScheduleError("SCHEDULE_CONNECT_IP должен содержать IPv4-адрес сайта.") from None
         self.http = http or httpx.AsyncClient(
             timeout=httpx.Timeout(30, connect=10),
             follow_redirects=True,
@@ -158,17 +166,31 @@ class ScheduleClient:
         """Дополнительный клиент для серверов, отклоняющих обычный Python TLS."""
         logger.info("Schedule browser fallback: host=lk.ks.psuti.ru group=%s week=%s", params["obj"], params.get("wk"))
         try:
-            # Используем системный DNS, а не отдельный DNS-резолвер libcurl.
-            addresses = await asyncio.get_running_loop().getaddrinfo(
-                "lk.ks.psuti.ru", 443, family=socket.AF_INET, type=socket.SOCK_STREAM,
-            )
-            ips = list(dict.fromkeys(address[4][0] for address in addresses))
-            resolve = ["lk.ks.psuti.ru:443:" + ",".join(ips)]
-            async with AsyncSession(
-                impersonate="chrome", trust_env=False,
-                curl_options={CurlOpt.RESOLVE: resolve},
-            ) as session:
-                result = await session.get(BASE_URL, params=params, timeout=30, allow_redirects=True)
+            if self.connect_ip:
+                ips = [self.connect_ip]
+            else:
+                # Системный DNS; пробуем каждый адрес отдельным соединением.
+                addresses = await asyncio.get_running_loop().getaddrinfo(
+                    "lk.ks.psuti.ru", 443, family=socket.AF_INET, type=socket.SOCK_STREAM,
+                )
+                ips = list(dict.fromkeys(address[4][0] for address in addresses))
+            last_error = None
+            for ip in ips:
+                logger.info("Schedule browser connecting: ip=%s", ip)
+                try:
+                    async with AsyncSession(
+                        impersonate="chrome", trust_env=False,
+                        curl_options={CurlOpt.RESOLVE: [f"lk.ks.psuti.ru:443:{ip}"]},
+                    ) as session:
+                        result = await session.get(BASE_URL, params=params, timeout=15, allow_redirects=True)
+                    break
+                except RequestException as error:
+                    last_error = error
+                    logger.warning("Schedule browser IP failed: ip=%s error=%s", ip, type(error).__name__)
+            else:
+                if last_error is not None:
+                    raise last_error
+                raise OSError("DNS returned no IPv4 addresses")
         except (RequestException, OSError) as error:
             raise httpx.ConnectError(
                 f"Browser transport {type(error).__name__}: {error}",
@@ -193,9 +215,12 @@ class ScheduleClient:
         try:
             for attempt in range(2):
                 try:
-                    response = await self.http.get(
-                        BASE_URL, params=params, headers={"Connection": "close"},
-                    )
+                    if self.connect_ip:
+                        response = await self._browser_get(params)
+                    else:
+                        response = await self.http.get(
+                            BASE_URL, params=params, headers={"Connection": "close"},
+                        )
                     break
                 except httpx.RemoteProtocolError:
                     if attempt == 1:

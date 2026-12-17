@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
+from curl_cffi import CurlOpt
+from curl_cffi.requests.exceptions import RequestException
 import httpx
 from telegram import Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
@@ -345,6 +347,32 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(constructor.call_args.kwargs["trust_env"])
         self.assertEqual(response.content, result.content)
         self.assertEqual(parse_week(response.content, 174, str(response.url)).id, 901)
+
+    async def test_browser_tries_second_dns_address_after_first_disconnects(self):
+        bad = AsyncMock()
+        bad.__aenter__.return_value = bad
+        bad.get.side_effect = RequestException("Connection closed abruptly")
+        good = AsyncMock()
+        good.__aenter__.return_value = good
+        good.get.return_value = SimpleNamespace(status_code=200, content=page().encode(), url=BASE_URL)
+        addresses = [(2, 1, 6, "", (ip, 443)) for ip in ("192.0.2.1", "192.0.2.2")]
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo", new=AsyncMock(return_value=addresses)), patch("app.schedule.AsyncSession", side_effect=[bad, good]) as constructor, self.assertLogs("app.schedule", level="WARNING"):
+            response = await self.client._browser_get({"mn": 2, "obj": 174})
+        self.assertEqual(response.status_code, 200)
+        options = [call.kwargs["curl_options"][CurlOpt.RESOLVE] for call in constructor.call_args_list]
+        self.assertEqual(options, [["lk.ks.psuti.ru:443:192.0.2.1"], ["lk.ks.psuti.ru:443:192.0.2.2"]])
+
+    async def test_configured_ip_bypasses_dns_and_regular_client(self):
+        await self.client.close()
+        with patch.dict("os.environ", {"SCHEDULE_CONNECT_IP": "192.0.2.2"}):
+            self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: self.fail("Regular client must not run"))))
+        session = AsyncMock()
+        session.__aenter__.return_value = session
+        session.get.return_value = SimpleNamespace(status_code=200, content=page().encode(), url=BASE_URL)
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo", new=AsyncMock(side_effect=AssertionError("DNS must not run"))), patch("app.schedule.AsyncSession", return_value=session) as constructor:
+            week = await self.client.get_week(174)
+        self.assertEqual(len(week.lessons), 2)
+        self.assertEqual(constructor.call_args.kwargs["curl_options"][CurlOpt.RESOLVE], ["lk.ks.psuti.ru:443:192.0.2.2"])
 
 
 class FakeTelegram(BaseRequest):
