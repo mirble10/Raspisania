@@ -1,8 +1,9 @@
 """Получение расписания из публичных HTML-страниц колледжа."""
 
 import asyncio
-from dataclasses import dataclass
-from datetime import date, datetime, time
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timezone
+from email.utils import parsedate_to_datetime
 from ipaddress import IPv4Address
 import logging
 import os
@@ -20,6 +21,11 @@ import httpx
 BASE_URL = "https://lk.ks.psuti.ru/"
 DATE_PATTERN = r"\d{2}\.\d{2}\.\d{4}"
 logger = logging.getLogger(__name__)
+
+CACHE_TTL = 600          # 10 минут — свежие данные
+STALE_TTL = 86400        # 24 часа — предел использования старого кеша
+FAILED_RETRY_TTL = 60   # Не повторяем неудачную загрузку каждую секунду
+CACHE_MAX_SIZE = 128
 
 
 class ScheduleError(Exception):
@@ -53,6 +59,7 @@ class Week:
     groups: dict[int, str]
     url: str
     id: int | None = None
+    is_stale: bool = False  # True, если возвращены старые данные после сбоя
 
 
 def parse_date(value: str) -> date:
@@ -141,6 +148,22 @@ def parse_week(html: str | bytes, group_id: int, url: str = BASE_URL) -> Week:
     )
 
 
+def retry_delay(value: str | None, default: float) -> float:
+    """Retry-After может содержать секунды или HTTP-дату."""
+    if value:
+        try:
+            return max(default, float(int(value)))
+        except ValueError:
+            try:
+                moment = parsedate_to_datetime(value)
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                return max(default, (moment - datetime.now(timezone.utc)).total_seconds())
+            except (ValueError, TypeError, OverflowError):
+                pass
+    return default
+
+
 class ScheduleClient:
     def __init__(self, default_group: int = 174, *, http: httpx.AsyncClient | None = None):
         self.default_group = default_group
@@ -159,37 +182,54 @@ class ScheduleClient:
             ),
         )
         self._cache: dict[tuple[int, int | None], tuple[float, Week]] = {}
+        self._failures: dict[tuple[int, int | None], tuple[float, str]] = {}
+        # Запросы одной группы и недели не дублируются при одновременном вызове.
+        self._locks = [asyncio.Lock() for _ in range(32)]
+        self._reader_lock = asyncio.Lock()
+        self._reader_until = 0.0
+        self._origin_until = 0.0
 
     async def close(self):
         await self.http.aclose()
 
     async def _reader_get(self, params: dict) -> httpx.Response:
-        """Получение публичного HTML через сервис с выбранной страной выхода."""
-        source_url = str(httpx.URL(BASE_URL).copy_merge_params(params))
-        logger.info("Schedule reader request: country=ru group=%s week=%s", params["obj"], params.get("wk"))
-        response = await self.http.get(
-            "https://r.jina.ai/" + source_url,
-            headers={
-                "Authorization": "Bearer " + self.reader_key,
-                "X-Proxy": "ru",
-                "X-Engine": "browser",
-                "X-Respond-With": "html",
-                "X-No-Cache": "true",
-            },
-            timeout=60,
-        )
-        logger.info("Schedule reader response: status=%s", response.status_code)
-        if response.status_code in (401, 403):
-            raise ScheduleError("Сервис загрузки расписания отклонил запрос. Проверь JINA_API_KEY и доступ к выбранному режиму.")
-        if response.status_code in (402, 429):
-            raise ScheduleError("Исчерпана квота или достигнут лимит сервиса загрузки расписания.")
-        if not response.is_success:
-            raise ScheduleError("Сервис загрузки расписания не смог получить страницу сайта. Попробуй позже.")
-        # Ссылки в Telegram должны открывать исходный сайт, а не API посредника.
-        return httpx.Response(
-            200, content=response.content,
-            request=httpx.Request("GET", source_url),
-        )
+        """Jina используется только как последний резервный источник."""
+        async with self._reader_lock:
+            if not self.reader_key:
+                raise ScheduleError("JINA_API_KEY не задан.")
+            if monotonic() < self._reader_until:
+                raise ScheduleError("Jina AI временно отключён после ошибки API.")
+
+            source_url = str(httpx.URL(BASE_URL).copy_merge_params(params))
+            logger.info("Schedule reader request: group=%s week=%s", params["obj"], params.get("wk"))
+            response = await self.http.get(
+                "https://r.jina.ai/" + source_url,
+                headers={
+                    "Authorization": "Bearer " + self.reader_key,
+                    "X-Proxy": "ru",
+                    "X-Engine": "browser",
+                    "X-Respond-With": "html",
+                    # Не отключаем кеш Jina принудительно.
+                },
+                timeout=30,
+            )
+            status = response.status_code
+            logger.info("Schedule reader response: status=%s retry_after=%s",
+                        status, response.headers.get("Retry-After"))
+            if not response.is_success:
+                logger.warning("Jina API HTTP %s: %s", status, response.text[:1000].replace(self.reader_key, "[REDACTED]"))
+                if status in (401, 403, 402, 429):
+                    default_delay = {401: 900, 403: 900, 402: 3600, 429: 60}[status]
+                    delay = retry_delay(response.headers.get("Retry-After"), default_delay)
+                    self._reader_until = monotonic() + delay
+                    logger.warning("Jina cooldown: %.0f seconds", delay)
+                response.raise_for_status()
+
+            # Ссылки Telegram должны вести на сайт колледжа, а не на Jina.
+            return httpx.Response(
+                200, content=response.content,
+                request=httpx.Request("GET", source_url),
+            )
 
     async def _browser_get(self, params: dict) -> httpx.Response:
         """Дополнительный клиент для серверов, отклоняющих обычный Python TLS."""
@@ -228,64 +268,111 @@ class ScheduleClient:
         # curl уже распаковал тело; не переносим Content-Encoding, иначе HTTPX распакует его повторно.
         response = httpx.Response(
             result.status_code, content=result.content,
+            headers={"Retry-After": result.headers["Retry-After"]}
+            if "Retry-After" in result.headers else None,
             request=httpx.Request("GET", result.url),
         )
         logger.info("Schedule browser response: status=%s", response.status_code)
         return response
 
-    async def get_week(self, group_id: int, week_id: int | None = None) -> Week:
-        key = (group_id, week_id)
-        cached = self._cache.get(key)
-        if cached and monotonic() - cached[0] < 60:
-            return cached[1]
+    async def _direct_get(self, params: dict) -> httpx.Response:
+        """Обычный HTTP-запрос без платных посредников."""
+        return await self.http.get(
+            BASE_URL, params=params, headers={"Connection": "close"},
+            timeout=15,
+        )
+
+    async def _load_week(self, group_id: int, week_id: int | None) -> Week:
         params = {"mn": 2, "obj": group_id}
         if week_id is not None:
             params["wk"] = week_id
-        try:
-            for attempt in range(2):
-                try:
-                    if self.reader_key:
-                        response = await self._reader_get(params)
-                    elif self.connect_ip:
-                        response = await self._browser_get(params)
-                    else:
-                        response = await self.http.get(
-                            BASE_URL, params=params, headers={"Connection": "close"},
-                        )
-                    break
-                except httpx.RemoteProtocolError:
-                    if attempt == 1:
-                        response = await self._browser_get(params)
-                        break
-                    logger.warning(
-                        "Schedule connection closed before response; retrying once: group=%s week=%s",
-                        group_id, week_id,
+
+        if monotonic() < self._origin_until:
+            raise ScheduleError("Сайт колледжа временно ограничил частоту запросов.")
+
+        # Если IP явно задан администратором, используем настроенный транспорт первым.
+        if self.connect_ip:
+            sources = [("curl_cffi", self._browser_get), ("httpx", self._direct_get)]
+        else:
+            sources = [("httpx", self._direct_get), ("curl_cffi", self._browser_get)]
+        if self.reader_key and monotonic() >= self._reader_until:
+            sources.append(("jina", self._reader_get))
+
+        errors = []
+        for name, fetch in sources:
+            if monotonic() < self._origin_until:
+                raise ScheduleError("Сайт колледжа временно ограничил частоту запросов.")
+            try:
+                response = await fetch(params)
+                # Не пытаемся обойти ограничение запросов самого сайта колледжа.
+                if name != "jina" and response.status_code == 429:
+                    self._origin_until = monotonic() + retry_delay(
+                        response.headers.get("Retry-After"), 60,
                     )
-                    await asyncio.sleep(0.5)
-            response.raise_for_status()
-        except httpx.HTTPError as error:
-            logger.warning(
-                "Schedule request failed: host=lk.ks.psuti.ru group=%s week=%s error=%s detail=%s cause=%s",
-                group_id, week_id, type(error).__name__, str(error),
-                str(error.__cause__) if error.__cause__ else "none",
-            )
-            if isinstance(error, httpx.HTTPStatusError):
-                detail = f"Сервер сайта вернул HTTP {error.response.status_code}."
-            elif isinstance(error, httpx.TimeoutException):
-                detail = "Сайт не ответил серверу бота вовремя."
-            elif isinstance(error, httpx.RemoteProtocolError):
-                detail = "Сайт закрыл соединение с сервером бота без HTTP-ответа."
-            else:
-                detail = "С сервера бота не удалось установить соединение с сайтом."
-            raise ScheduleError(f"Сайт расписания сейчас недоступен. {detail} Попробуй немного позже.") from error
-        try:
-            week = parse_week(response.content, group_id, str(response.url))
-        except ValueError as error:
-            raise ScheduleError("Не удалось прочитать даты или время на сайте. Попробуй позже.") from error
-        if len(self._cache) >= 128:
-            self._cache.pop(next(iter(self._cache)))
-        self._cache[key] = (monotonic(), week)
-        return week
+                    logger.warning("College rate limit: HTTP 429")
+                    raise ScheduleError("Сайт колледжа временно ограничил частоту запросов.")
+                response.raise_for_status()
+                # HTTP 200 не гарантирует, что пришло расписание: проверяем HTML.
+                week = parse_week(response.content, group_id, str(response.url))
+            except (httpx.HTTPError, ScheduleError, ValueError) as error:
+                logger.warning("Schedule source failed: source=%s group=%s week=%s error=%s detail=%s",
+                               name, group_id, week_id, type(error).__name__, error)
+                if monotonic() < self._origin_until:
+                    raise ScheduleError("Сайт колледжа временно ограничил частоту запросов.") from error
+                errors.append(name)
+                continue
+
+            logger.info("Schedule loaded: source=%s group=%s week=%s", name, group_id, week_id)
+            return week
+
+        logger.warning("All schedule sources failed: group=%s week=%s sources=%s",
+                       group_id, week_id, ", ".join(errors))
+        raise ScheduleError("Сайт расписания сейчас недоступен. Попробуй немного позже.")
+
+    @staticmethod
+    def _stale_week(cached: tuple[float, Week] | None, week_id: int | None) -> Week | None:
+        if cached is None or monotonic() - cached[0] > STALE_TTL:
+            return None
+        week = cached[1]
+        # Не выдаём уже завершившуюся неделю за текущую после смены дат.
+        if week_id is None and date.today() > week.end:
+            return None
+        return replace(week, is_stale=True)
+
+    async def get_week(self, group_id: int, week_id: int | None = None) -> Week:
+        key = (group_id, week_id)
+        async with self._locks[hash(key) % len(self._locks)]:
+            cached = self._cache.get(key)
+            if cached and monotonic() - cached[0] < CACHE_TTL:
+                if week_id is not None or date.today() <= cached[1].end:
+                    return cached[1]
+
+            failure = self._failures.get(key)
+            if failure and monotonic() < failure[0]:
+                stale = self._stale_week(cached, week_id)
+                if stale is not None:
+                    return stale
+                raise ScheduleError(failure[1])
+
+            try:
+                week = await self._load_week(group_id, week_id)
+            except ScheduleError as error:
+                if key not in self._failures and len(self._failures) >= CACHE_MAX_SIZE:
+                    self._failures.pop(next(iter(self._failures)))
+                self._failures[key] = (monotonic() + FAILED_RETRY_TTL, str(error))
+                stale = self._stale_week(cached, week_id)
+                if stale is not None:
+                    logger.warning("Serving stale schedule: group=%s week=%s", group_id, week_id)
+                    return stale
+                raise
+
+            self._failures.pop(key, None)
+            # Вытесняем наиболее старую запись; обновление существующей не удаляет другие.
+            if key not in self._cache and len(self._cache) >= CACHE_MAX_SIZE:
+                oldest = min(self._cache, key=lambda item: self._cache[item][0])
+                self._cache.pop(oldest)
+            self._cache[key] = (monotonic(), week)
+            return week
 
     async def get_groups(self) -> dict[int, str]:
         return (await self.get_week(self.default_group)).groups
