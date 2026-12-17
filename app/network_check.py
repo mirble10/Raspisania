@@ -10,6 +10,7 @@ import socket
 import ssl
 from time import monotonic
 
+import certifi
 from curl_cffi import CurlHttpVersion, CurlOpt
 from curl_cffi.requests import Session
 
@@ -17,9 +18,9 @@ HOST = "lk.ks.psuti.ru"
 PATH = "/?mn=2&obj=174"
 
 
-def raw_probe(ip, timeout, *, tls=True, tls12=False, http10=False):
+def raw_probe(ip, timeout, *, tls=True, tls12=False, http10=False, path=PATH):
     name = f"raw-{'https' if tls else 'http'}-{'1.0' if http10 else '1.1'}-{'tls12' if tls12 else 'auto'}"
-    result = {"probe": name, "ip": ip, "phase": "tcp"}
+    result = {"probe": name, "ip": ip, "path": path, "phase": "tcp"}
     started = monotonic()
     try:
         with socket.create_connection((ip, 443 if tls else 80), timeout=timeout) as tcp:
@@ -27,7 +28,7 @@ def raw_probe(ip, timeout, *, tls=True, tls12=False, http10=False):
             try:
                 if tls:
                     result["phase"] = "tls"
-                    context = ssl.create_default_context()
+                    context = ssl.create_default_context(cafile=certifi.where())
                     context.set_alpn_protocols(["http/1.1"])
                     if tls12:
                         context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -39,7 +40,7 @@ def raw_probe(ip, timeout, *, tls=True, tls12=False, http10=False):
                     )
                 version = "1.0" if http10 else "1.1"
                 request = (
-                    f"GET {PATH} HTTP/{version}\r\nHost: {HOST}\r\n"
+                    f"GET {path} HTTP/{version}\r\nHost: {HOST}\r\n"
                     "User-Agent: Mozilla/5.0\r\nAccept: text/html\r\n"
                     "Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
                 )
@@ -99,6 +100,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ip", default="82.179.192.11")
     parser.add_argument("--timeout", type=float, default=8)
+    parser.add_argument("--paths", action="store_true", help="Сравнить главную страницу, CSS и разные URL расписания")
     args = parser.parse_args()
     probes = (
         lambda: raw_probe(args.ip, args.timeout),
@@ -108,6 +110,11 @@ def main():
         lambda: curl_probe(args.ip, args.timeout, "firefox"),
         lambda: raw_probe(args.ip, args.timeout, tls=False),
     )
+    if args.paths:
+        probes = tuple(
+            lambda path=path: raw_probe(args.ip, args.timeout, path=path)
+            for path in ("/", "/?mn=2", "/index.php?mn=2&obj=174", "/lib/css/wv_20230927.css")
+        )
     found = False
     for probe in probes:
         result = probe()
