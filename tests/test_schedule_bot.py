@@ -374,6 +374,42 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(week.lessons), 2)
         self.assertEqual(constructor.call_args.kwargs["curl_options"][CurlOpt.RESOLVE], ["lk.ks.psuti.ru:443:192.0.2.2"])
 
+    async def test_reader_routes_to_ru_and_preserves_original_week_links(self):
+        await self.client.close()
+        requests = []
+
+        def reader(request):
+            requests.append(request)
+            return httpx.Response(200, text=session_page())
+
+        with patch.dict("os.environ", {"JINA_API_KEY": "test-reader-key", "SCHEDULE_CONNECT_IP": "192.0.2.2"}):
+            self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(reader)))
+        week = await self.client.get_week(174, 901)
+        self.assertEqual(requests[0].url.host, "r.jina.ai")
+        self.assertEqual(requests[0].headers["X-Proxy"], "ru")
+        self.assertEqual(requests[0].headers["X-Respond-With"], "html")
+        self.assertEqual(requests[0].headers["Authorization"], "Bearer test-reader-key")
+        self.assertEqual(week.url, BASE_URL + "?mn=2&obj=174&wk=901")
+        self.assertEqual(week.id, 901)
+        await self.client.get_week(174, 901)
+        self.assertEqual(len(requests), 1)
+
+    async def test_reader_rejects_invalid_key_without_logging_credentials(self):
+        await self.client.close()
+        with patch.dict("os.environ", {"JINA_API_KEY": "private-test-key"}):
+            self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(401, text="private-test-key"))))
+        with self.assertLogs("app.schedule", level="INFO") as logs:
+            with self.assertRaisesRegex(ScheduleError, "JINA_API_KEY"):
+                await self.client.get_week(174)
+        self.assertNotIn("private-test-key", "\n".join(logs.output))
+
+    async def test_reader_handles_rate_limit_without_parsing_error_as_timetable(self):
+        await self.client.close()
+        with patch.dict("os.environ", {"JINA_API_KEY": "test-reader-key"}):
+            self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(429))))
+        with self.assertRaisesRegex(ScheduleError, "лимит"):
+            await self.client.get_week(174)
+
 
 class FakeTelegram(BaseRequest):
     """Локальный Telegram API: проверяем диспетчер без токена и внешних сообщений."""

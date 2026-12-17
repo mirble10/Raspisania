@@ -144,6 +144,7 @@ def parse_week(html: str | bytes, group_id: int, url: str = BASE_URL) -> Week:
 class ScheduleClient:
     def __init__(self, default_group: int = 174, *, http: httpx.AsyncClient | None = None):
         self.default_group = default_group
+        self.reader_key = os.environ.get("JINA_API_KEY", "").strip()
         self.connect_ip = os.environ.get("SCHEDULE_CONNECT_IP", "").strip()
         if self.connect_ip:
             try:
@@ -161,6 +162,34 @@ class ScheduleClient:
 
     async def close(self):
         await self.http.aclose()
+
+    async def _reader_get(self, params: dict) -> httpx.Response:
+        """Получение публичного HTML через сервис с выбранной страной выхода."""
+        source_url = str(httpx.URL(BASE_URL).copy_merge_params(params))
+        logger.info("Schedule reader request: country=ru group=%s week=%s", params["obj"], params.get("wk"))
+        response = await self.http.get(
+            "https://r.jina.ai/" + source_url,
+            headers={
+                "Authorization": "Bearer " + self.reader_key,
+                "X-Proxy": "ru",
+                "X-Engine": "browser",
+                "X-Respond-With": "html",
+                "X-No-Cache": "true",
+            },
+            timeout=60,
+        )
+        logger.info("Schedule reader response: status=%s", response.status_code)
+        if response.status_code in (401, 403):
+            raise ScheduleError("Сервис загрузки расписания отклонил запрос. Проверь JINA_API_KEY и доступ к выбранному режиму.")
+        if response.status_code in (402, 429):
+            raise ScheduleError("Исчерпана квота или достигнут лимит сервиса загрузки расписания.")
+        if not response.is_success:
+            raise ScheduleError("Сервис загрузки расписания не смог получить страницу сайта. Попробуй позже.")
+        # Ссылки в Telegram должны открывать исходный сайт, а не API посредника.
+        return httpx.Response(
+            200, content=response.content,
+            request=httpx.Request("GET", source_url),
+        )
 
     async def _browser_get(self, params: dict) -> httpx.Response:
         """Дополнительный клиент для серверов, отклоняющих обычный Python TLS."""
@@ -215,7 +244,9 @@ class ScheduleClient:
         try:
             for attempt in range(2):
                 try:
-                    if self.connect_ip:
+                    if self.reader_key:
+                        response = await self._reader_get(params)
+                    elif self.connect_ip:
                         response = await self._browser_get(params)
                     else:
                         response = await self.http.get(
