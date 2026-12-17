@@ -10,7 +10,7 @@
 Требуется Python 3.10 или новее. В этом проекте уже есть окружение `.venv`.
 
 ```bash
-.venv/bin/python -m pip install -r requirements-bot.txt
+.venv/bin/python -m pip install -r requirements.txt
 cp .env.example .env
 ```
 
@@ -31,6 +31,19 @@ BOT_TIMEZONE=Europe/Samara
 
 Открой созданного бота в Telegram и отправь `/start`. Он работает,
 пока запущен этот процесс; остановка — `Ctrl+C`.
+
+## Railway
+
+Файл `requirements.txt` в корне проекта содержит все зависимости, включая
+`python-dotenv` для импорта `dotenv`. Railway устанавливает их при сборке.
+В `railway.json` задана команда запуска `python bot.py`.
+
+В Variables сервиса добавь `BOT_TOKEN`, `DEFAULT_GROUP_ID=174` и
+`BOT_TIMEZONE=Europe/Samara`. Файл `.env` загружать не требуется.
+После загрузки этих файлов запусти новый deployment со сборкой.
+Если в настройках сервиса задана своя команда запуска, выставь `python bot.py`.
+Используй один экземпляр сервиса; локальный бот с тем же токеном останови
+перед запуском Railway, чтобы не возникал конфликт polling.
 
 ## Кнопки и команды
 
