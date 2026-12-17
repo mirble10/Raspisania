@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
@@ -305,11 +306,45 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
 
         self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(disconnected)))
+        self.client._browser_get = AsyncMock(side_effect=httpx.RemoteProtocolError("Server disconnected without sending a response."))
         with patch("app.schedule.asyncio.sleep", new_callable=AsyncMock), self.assertLogs("app.schedule", level="WARNING") as logs:
             with self.assertRaisesRegex(ScheduleError, "без HTTP-ответа"):
                 await self.client.get_week(174)
         self.assertEqual(len(requests), 2)
+        self.client._browser_get.assert_awaited_once_with({"mn": 2, "obj": 174})
         self.assertIn("RemoteProtocolError", logs.output[-1])
+
+    async def test_browser_fallback_recovers_schedule_after_python_disconnects(self):
+        await self.client.close()
+
+        def disconnected(request):
+            raise httpx.RemoteProtocolError("Server disconnected", request=request)
+
+        self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(disconnected)))
+        self.client._browser_get = AsyncMock(return_value=httpx.Response(
+            200, text=session_page(), request=httpx.Request("GET", BASE_URL + "?mn=2&obj=174&wk=901"),
+        ))
+        with patch("app.schedule.asyncio.sleep", new_callable=AsyncMock), self.assertLogs("app.schedule", level="WARNING"):
+            week = await self.client.get_week(174, 901)
+        self.client._browser_get.assert_awaited_once_with({"mn": 2, "obj": 174, "wk": 901})
+        self.assertEqual(week.id, 901)
+        self.assertTrue(any(lesson.number == "Консультация" for lesson in week.lessons))
+
+    async def test_browser_transport_preserves_url_without_double_decompression(self):
+        result = SimpleNamespace(
+            status_code=200, content=session_page().encode(),
+            url=BASE_URL + "?mn=2&obj=174&wk=901",
+        )
+        fake_session = AsyncMock()
+        fake_session.__aenter__.return_value = fake_session
+        fake_session.get.return_value = result
+        address = [(2, 1, 6, "", ("192.0.2.1", 443))]
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo", new=AsyncMock(return_value=address)), patch("app.schedule.AsyncSession", return_value=fake_session) as constructor:
+            response = await self.client._browser_get({"mn": 2, "obj": 174, "wk": 901})
+        self.assertEqual(constructor.call_args.kwargs["impersonate"], "chrome")
+        self.assertFalse(constructor.call_args.kwargs["trust_env"])
+        self.assertEqual(response.content, result.content)
+        self.assertEqual(parse_week(response.content, 174, str(response.url)).id, 901)
 
 
 class FakeTelegram(BaseRequest):

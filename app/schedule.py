@@ -5,10 +5,14 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 import logging
 import re
+import socket
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
+from curl_cffi import CurlOpt
+from curl_cffi.requests import AsyncSession
+from curl_cffi.requests.exceptions import RequestException
 import httpx
 
 BASE_URL = "https://lk.ks.psuti.ru/"
@@ -150,6 +154,34 @@ class ScheduleClient:
     async def close(self):
         await self.http.aclose()
 
+    async def _browser_get(self, params: dict) -> httpx.Response:
+        """Дополнительный клиент для серверов, отклоняющих обычный Python TLS."""
+        logger.info("Schedule browser fallback: host=lk.ks.psuti.ru group=%s week=%s", params["obj"], params.get("wk"))
+        try:
+            # Используем системный DNS, а не отдельный DNS-резолвер libcurl.
+            addresses = await asyncio.get_running_loop().getaddrinfo(
+                "lk.ks.psuti.ru", 443, family=socket.AF_INET, type=socket.SOCK_STREAM,
+            )
+            ips = list(dict.fromkeys(address[4][0] for address in addresses))
+            resolve = ["lk.ks.psuti.ru:443:" + ",".join(ips)]
+            async with AsyncSession(
+                impersonate="chrome", trust_env=False,
+                curl_options={CurlOpt.RESOLVE: resolve},
+            ) as session:
+                result = await session.get(BASE_URL, params=params, timeout=30, allow_redirects=True)
+        except (RequestException, OSError) as error:
+            raise httpx.ConnectError(
+                f"Browser transport {type(error).__name__}: {error}",
+                request=httpx.Request("GET", BASE_URL, params=params),
+            ) from error
+        # curl уже распаковал тело; не переносим Content-Encoding, иначе HTTPX распакует его повторно.
+        response = httpx.Response(
+            result.status_code, content=result.content,
+            request=httpx.Request("GET", result.url),
+        )
+        logger.info("Schedule browser response: status=%s", response.status_code)
+        return response
+
     async def get_week(self, group_id: int, week_id: int | None = None) -> Week:
         key = (group_id, week_id)
         cached = self._cache.get(key)
@@ -167,7 +199,8 @@ class ScheduleClient:
                     break
                 except httpx.RemoteProtocolError:
                     if attempt == 1:
-                        raise
+                        response = await self._browser_get(params)
+                        break
                     logger.warning(
                         "Schedule connection closed before response; retrying once: group=%s week=%s",
                         group_id, week_id,
