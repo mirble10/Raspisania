@@ -1,5 +1,6 @@
 """Получение расписания из публичных HTML-страниц колледжа."""
 
+import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, time
 import logging
@@ -140,7 +141,9 @@ class ScheduleClient:
         self.http = http or httpx.AsyncClient(
             timeout=httpx.Timeout(30, connect=10),
             follow_redirects=True,
-            transport=httpx.AsyncHTTPTransport(retries=1),
+            transport=httpx.AsyncHTTPTransport(
+                retries=1, limits=httpx.Limits(max_keepalive_connections=0),
+            ),
         )
         self._cache: dict[tuple[int, int | None], tuple[float, Week]] = {}
 
@@ -156,7 +159,20 @@ class ScheduleClient:
         if week_id is not None:
             params["wk"] = week_id
         try:
-            response = await self.http.get(BASE_URL, params=params)
+            for attempt in range(2):
+                try:
+                    response = await self.http.get(
+                        BASE_URL, params=params, headers={"Connection": "close"},
+                    )
+                    break
+                except httpx.RemoteProtocolError:
+                    if attempt == 1:
+                        raise
+                    logger.warning(
+                        "Schedule connection closed before response; retrying once: group=%s week=%s",
+                        group_id, week_id,
+                    )
+                    await asyncio.sleep(0.5)
             response.raise_for_status()
         except httpx.HTTPError as error:
             logger.warning(
@@ -168,6 +184,8 @@ class ScheduleClient:
                 detail = f"Сервер сайта вернул HTTP {error.response.status_code}."
             elif isinstance(error, httpx.TimeoutException):
                 detail = "Сайт не ответил серверу бота вовремя."
+            elif isinstance(error, httpx.RemoteProtocolError):
+                detail = "Сайт закрыл соединение с сервером бота без HTTP-ответа."
             else:
                 detail = "С сервера бота не удалось установить соединение с сайтом."
             raise ScheduleError(f"Сайт расписания сейчас недоступен. {detail} Попробуй немного позже.") from error

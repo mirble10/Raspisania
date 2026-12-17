@@ -279,6 +279,38 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ScheduleError, "вовремя"):
                 await self.client.get_week(174)
 
+    async def test_closed_connection_is_retried_and_schedule_recovers(self):
+        await self.client.close()
+        requests = []
+
+        def disconnected_once(request):
+            requests.append(request)
+            if len(requests) == 1:
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+            return httpx.Response(200, text=page())
+
+        self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(disconnected_once)))
+        with patch("app.schedule.asyncio.sleep", new_callable=AsyncMock), self.assertLogs("app.schedule", level="WARNING"):
+            week = await self.client.get_week(174)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(len(week.lessons), 2)
+        self.assertTrue(all(request.headers["Connection"] == "close" for request in requests))
+
+    async def test_permanent_disconnect_stops_after_two_attempts(self):
+        await self.client.close()
+        requests = []
+
+        def disconnected(request):
+            requests.append(request)
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+
+        self.client = ScheduleClient(http=httpx.AsyncClient(transport=httpx.MockTransport(disconnected)))
+        with patch("app.schedule.asyncio.sleep", new_callable=AsyncMock), self.assertLogs("app.schedule", level="WARNING") as logs:
+            with self.assertRaisesRegex(ScheduleError, "без HTTP-ответа"):
+                await self.client.get_week(174)
+        self.assertEqual(len(requests), 2)
+        self.assertIn("RemoteProtocolError", logs.output[-1])
+
 
 class FakeTelegram(BaseRequest):
     """Локальный Telegram API: проверяем диспетчер без токена и внешних сообщений."""
