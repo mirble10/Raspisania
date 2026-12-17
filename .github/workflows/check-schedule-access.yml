@@ -19,7 +19,7 @@ jobs:
         run: python3 -m pip install -r requirements.txt
 
       - name: Check HTTP and TLS variants
-        run: python3 -m app.network_check --ip 82.179.192.11 --timeout 8
+        run: python3 -m app.network_check --ip 82.179.192.11 --timeout 8 --paths
 
       - name: Check timetable from GitHub network
         run: |
